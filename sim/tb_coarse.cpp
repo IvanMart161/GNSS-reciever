@@ -1,8 +1,10 @@
 #include "Vaxi4_lite_acqu.h"
 #include "detector_cfar.hpp" 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -14,6 +16,7 @@ constexpr uint32_t REG_CTRL = 0x00;
 constexpr uint32_t REG_PHASE_STEP = 0x08;
 constexpr uint32_t REG_DOPPLER_STEP = 0x0C;
 constexpr int AXI_TIMEOUT_CYCLES = 100;
+constexpr double SAMPLE_RATE_HZ = 3819200.0;
 
 void axi_write(Vaxi4_lite_acqu *top, uint32_t address, uint32_t data) {
   bool address_sent = false;
@@ -130,10 +133,12 @@ inline int sign_ext_18(uint32_t v) {
 }
 
 int32_t calc_doppler_step(int hz) {
-  return static_cast<int32_t>(hz * 4294967296.0 / 3819200.0);
+  return static_cast<int32_t>(hz * 4294967296.0 / SAMPLE_RATE_HZ);
 }
 
 int main(int argc, char **argv) {
+  using Clock = std::chrono::steady_clock;
+  const auto total_start = Clock::now();
   Verilated::commandArgs(argc, argv);
   Vaxi4_lite_acqu *top = new Vaxi4_lite_acqu;
 
@@ -176,6 +181,8 @@ int main(int argc, char **argv) {
 
   std::cout << "Starting 2D Doppler Search: -50 kHz to +50 kHz..." << std::endl;
 
+  uint64_t simulated_cycles = 0;
+  const auto search_start = Clock::now();
   bool global_signal_found = false;
   int best_doppler = 0;
   uint32_t best_shift = 0;
@@ -197,6 +204,7 @@ int main(int argc, char **argv) {
     axi_write(top, REG_CTRL, 1);
 
     while (!Verilated::gotFinish() && points_collected < 4096) {
+      ++simulated_cycles;
       top->aclk = 0;
       top->adc_input = (adc_idx < adc_data.size()) ? adc_data[adc_idx++] : 0;
       top->eval();
@@ -235,6 +243,7 @@ int main(int argc, char **argv) {
       global_signal_found = true;
     }
   }
+  const auto search_end = Clock::now();
   std::cout << "\n=======================================================\n";
   if (global_signal_found) {
     std::cout << ">>> СИГНАЛ ОБНАРУЖЕН (Критерий Неймана-Пирсона) <<<\n";
@@ -266,6 +275,29 @@ int main(int argc, char **argv) {
   s_file.write(reinterpret_cast<const char *>(mix_im.data()),
                mix_im.size() * sizeof(int32_t));
   s_file.close();
+
+  const auto total_end = Clock::now();
+  const double search_seconds =
+      std::chrono::duration<double>(search_end - search_start).count();
+  const double total_seconds =
+      std::chrono::duration<double>(total_end - total_start).count();
+  const double simulated_seconds = simulated_cycles / SAMPLE_RATE_HZ;
+  const double cycles_per_second =
+      search_seconds > 0.0 ? simulated_cycles / search_seconds : 0.0;
+
+  std::cout << std::fixed << std::setprecision(3);
+  std::cout << "\n=== Coarse acquisition performance ===\n"
+            << "Doppler bins: " << dopplers.size() << '\n'
+            << "Simulated input-clock cycles: " << simulated_cycles << '\n'
+            << "Acquisition time: " << search_seconds << " s\n"
+            << "Total process time: " << total_seconds << " s\n"
+            << "Simulation throughput: " << cycles_per_second / 1e6
+            << " Mcycles/s\n"
+            << "Equivalent input time at " << SAMPLE_RATE_HZ / 1e6
+            << " Msamples/s: " << simulated_seconds << " s\n"
+            << "Speedup vs. input real time: "
+            << (search_seconds > 0.0 ? simulated_seconds / search_seconds : 0.0)
+            << "x\n";
 
   std::cout << "Simulation finished successfully!" << std::endl;
   delete top;
