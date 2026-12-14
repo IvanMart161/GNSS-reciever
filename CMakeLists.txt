@@ -9,6 +9,22 @@ file(MAKE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/bin)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Устанавливаем Release-сборку по умолчанию, если не указана другая
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
+
+# Флаги максимальной производительности для Apple Silicon (M5) и Linux
+set(SIM_OPT_FLAGS -O3 -mcpu=native -DNDEBUG)
+
+# Опция для включения/выключения VCD-трассировки (по умолчанию ВЫКЛ для скорости)
+option(ENABLE_TRACE "Enable VCD waveform tracing" OFF)
+if(ENABLE_TRACE)
+    set(TRACE_ARG "--trace")
+else()
+    set(TRACE_ARG "")
+endif()
+
 set(COARSE_RTL_SRCS
     rtl_coarse/axi4_lite_acqu.sv
     rtl_coarse/top_acqu.sv
@@ -25,8 +41,8 @@ set(COARSE_RTL_SRCS
 )
 
 add_executable(coarse_sim sim/tb_coarse.cpp)
-
 target_include_directories(coarse_sim PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(coarse_sim PRIVATE ${SIM_OPT_FLAGS})
 
 verilate(coarse_sim
     SOURCES ${COARSE_RTL_SRCS}
@@ -34,7 +50,7 @@ verilate(coarse_sim
     INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/rtl_coarse/FFT
                  ${CMAKE_CURRENT_SOURCE_DIR}/rtl_coarse/IFFT
                  ${CMAKE_CURRENT_SOURCE_DIR}/rtl_coarse
-    VERILATOR_ARGS "--trace"
+    VERILATOR_ARGS ${TRACE_ARG}
                    "-Wno-fatal"
                    "-Wno-UNUSEDSIGNAL"
                    "-Wno-SYNCASYNCNET"
@@ -64,16 +80,15 @@ add_executable(tracking_sim
     sim/tb_track.cpp
     ${TRACKING_CPP_HDRS}
 )
-
 target_include_directories(tracking_sim PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-
 target_link_libraries(tracking_sim PRIVATE Eigen3::Eigen)
+target_compile_options(tracking_sim PRIVATE ${SIM_OPT_FLAGS})
 
 verilate(tracking_sim
     SOURCES ${TRACKING_RTL_SRCS}
     TOP_MODULE tracker_channel
     INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/rtl_track
-    VERILATOR_ARGS "--trace"
+    VERILATOR_ARGS ${TRACE_ARG}
                    "-Wno-fatal"
                    "-Wno-UNUSEDSIGNAL"
                    "-Wno-SYNCASYNCNET"
@@ -84,7 +99,7 @@ verilate(tracking_sim
 
 add_executable(signal_gen sim/generator_GPS_signal.cpp)
 target_include_directories(signal_gen PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_compile_options(signal_gen PRIVATE -O3)
+target_compile_options(signal_gen PRIVATE ${SIM_OPT_FLAGS})
 
 add_custom_target(gen
     COMMAND $<TARGET_FILE:signal_gen>
