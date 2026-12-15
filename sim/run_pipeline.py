@@ -51,14 +51,27 @@ def main():
     power_1d = np.fromfile(pow_path, dtype=np.uint64)
     FRAME_SIZE = 4096
 
-    dopplers = np.arange(-5000, 5001, 500)
+    dopplers = np.arange(-50000, 50001, 500)
     num_doppler = len(dopplers)
 
-    # Формируем 2D матрицу (21 x 4096)
+    expected_power_values = num_doppler * FRAME_SIZE
+    if power_1d.size != expected_power_values:
+        raise ValueError(
+            f"Expected {expected_power_values} power samples for "
+            f"{num_doppler} Doppler hypotheses, got {power_1d.size}"
+        )
+
     power_2d = power_1d.reshape((num_doppler, FRAME_SIZE)).astype(np.float64)
 
     # --- 2. Читаем спектры ---
     spectra_1d = np.fromfile(spec_path, dtype=np.int32)
+    expected_spectra_values = 4 * FRAME_SIZE
+    if spectra_1d.size != expected_spectra_values:
+        raise ValueError(
+            f"Expected {expected_spectra_values} spectrum samples, "
+            f"got {spectra_1d.size}"
+        )
+
     fft_re = spectra_1d[0:FRAME_SIZE]
     fft_im = spectra_1d[FRAME_SIZE : 2 * FRAME_SIZE]
     mix_re = spectra_1d[2 * FRAME_SIZE : 3 * FRAME_SIZE]
@@ -358,62 +371,8 @@ def main():
     else:
         print("[ВНИМАНИЕ] Файл слежения пуст. Графики трекинга не будут построены.")
 
-    # =========================================================
-    # FIGURE 6: Потактовое накопление коррелятора (Пила)[cite: 5]
-    # =========================================================
-    # tact_bin_path = "bin/correlation_tact.bin"
-    # if os.path.exists(tact_bin_path):
-    #     print(f"Чтение потактовых данных из {tact_bin_path}...")
-    #     tact_dtype = np.dtype([
-    #         ('tact',  np.uint32),
-    #         ('i_sum', np.int32),
-    #         ('q_sum', np.int32)
-    #     ])
-    #
-    #     tact_data = np.fromfile(tact_bin_path, dtype=tact_dtype)
-    #
-    #     if len(tact_data) > 0:
-    #         fig6 = plt.figure(figsize=(14, 8))
-    #         fig6.canvas.manager.set_window_title('Figure 6: Tact-by-Tact Correlation Accumulation')
-    #         ax6 = fig6.add_subplot(1, 1, 1)
-    #
-    #         # Переводим такты во время в миллисекундах (Частота выборки 38.192 МГц)
-    #         time_ms_tact = tact_data['tact'] / 38192.0
-    #
-    #         # Строим графики как в Matlab
-    #         ax6.plot(time_ms_tact, tact_data['i_sum'], label='I_P (Синфазный)', color='lime', linewidth=1)
-    #         ax6.plot(time_ms_tact, tact_data['q_sum'], label='Q_P (Квадратурный)', color='blue', linewidth=1)
-    #
-    #         ax6.set_title("Функция АКФ (Внутреннее состояние аккумулятора)")
-    #         ax6.set_xlabel("Время, мс")
-    #         ax6.set_ylabel("Значение в аккумуляторе")
-    #         ax6.legend(loc='upper left')
-    #         ax6.grid(True, linestyle='--', alpha=0.6)
-    #
-    #         # Добавляем вертикальные линии сброса каждую 1 мс
-    #         max_ms = int(np.ceil(time_ms_tact[-1]))
-    #         for ms in range(1, max_ms + 1):
-    #             ax6.axvline(x=ms, color='black', linestyle='--', alpha=0.7, linewidth=2)
-    #             ax6.text(ms, ax6.get_ylim()[0], f' Сброс {ms} мс', rotation=90, verticalalignment='bottom')
-    #
-    #         fig6.tight_layout()
-    #
-    #         # [NEW] БЕЗОПАСНОЕ СОХРАНЕНИЕ: Сохраняем график здесь, внутри условия существования tact_data
-    #         fig6.savefig(os.path.join(FIG_DIR, "fig6_tact_correlation.png"), dpi=300)
-    #         print("Сохранен график потактового накопления (fig6_tact_correlation.png)")
-    #     else:
-    #         print("[ВНИМАНИЕ] Файл потактового дампа пуст.")
-    # else:
-    #     print(f"[ВНИМАНИЕ] Файл {tact_bin_path} не найден.")
-    #
-    # print(f"\nВсе графики успешно сохранены в папку '{FIG_DIR}/'!")
-
-    # =========================================================================
-    # ОТОБРАЖЕНИЕ ВСЕХ ГРАФИКОВ[cite: 5]
-    # =========================================================================
-    print("\nПайплайн завершен. Открываю все окна с графиками...")
-    print("Закрой все окна графиков, чтобы завершить скрипт.")
-    plt.show()
+    plt.close("all")
+    print(f"\nПайплайн завершен. Графики сохранены в папке '{FIG_DIR}/'.")
 
 
 if __name__ == "__main__":
