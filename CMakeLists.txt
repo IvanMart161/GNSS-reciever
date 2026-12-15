@@ -10,7 +10,6 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(COARSE_RTL_SRCS
-    rtl_coarse/axi4_lite_acqu.sv
     rtl_coarse/top_acqu.sv
     rtl_coarse/buffer_loop.sv
     rtl_coarse/CIC_loop.sv
@@ -27,10 +26,11 @@ set(COARSE_RTL_SRCS
 add_executable(coarse_sim sim/tb_coarse.cpp)
 
 target_include_directories(coarse_sim PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(coarse_sim PRIVATE -O3 -march=native)
 
 verilate(coarse_sim
     SOURCES ${COARSE_RTL_SRCS}
-    TOP_MODULE axi4_lite_acqu
+    TOP_MODULE top_acqu
     INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/rtl_coarse/FFT
                  ${CMAKE_CURRENT_SOURCE_DIR}/rtl_coarse/IFFT
                  ${CMAKE_CURRENT_SOURCE_DIR}/rtl_coarse
@@ -42,7 +42,8 @@ verilate(coarse_sim
                    "-Wno-TIMESCALEMOD"
                    "-Wno-WIDTHTRUNC"
                    "-Wno-WIDTHEXPAND"
-    PREFIX Vaxi4_lite_acqu
+    OPT_FAST "-O3"
+    PREFIX Vtop_acqu
 )
 
 set(TRACKING_RTL_SRCS
@@ -66,6 +67,7 @@ add_executable(tracking_sim
 )
 
 target_include_directories(tracking_sim PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(tracking_sim PRIVATE -O3 -march=native)
 
 target_link_libraries(tracking_sim PRIVATE Eigen3::Eigen)
 
@@ -79,6 +81,7 @@ verilate(tracking_sim
                    "-Wno-SYNCASYNCNET"
                    "-Wno-PINCONNECTEMPTY"
                    "-Wno-TIMESCALEMOD"
+    OPT_FAST "-O3"
     PREFIX Vtracker_channel
 )
 

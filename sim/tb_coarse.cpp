@@ -1,124 +1,63 @@
-#include "Vaxi4_lite_acqu.h"
-#include "detector_cfar.hpp" 
+#include "Vtop_acqu.h"
+#include "detector_cfar.hpp"
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <ctime>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
-#include <stdexcept>
-#include <string>
 #include <vector>
 #include <verilated.h>
 
+#if defined(__APPLE__) || defined(__linux__)
+#include <sys/resource.h>
+#endif
+
 namespace {
-constexpr uint32_t REG_CTRL = 0x00;
-constexpr uint32_t REG_PHASE_STEP = 0x08;
-constexpr uint32_t REG_DOPPLER_STEP = 0x0C;
-constexpr int AXI_TIMEOUT_CYCLES = 100;
+constexpr int DOPPLER_MIN_HZ = -50000;
+constexpr int DOPPLER_MAX_HZ = 50000;
+constexpr int DOPPLER_STEP_HZ = 500;
+constexpr size_t FFT_SIZE = 4096;
+constexpr size_t DOPPLER_HYPOTHESES =
+    (DOPPLER_MAX_HZ - DOPPLER_MIN_HZ) / DOPPLER_STEP_HZ + 1;
+constexpr double ADC_SAMPLE_RATE_HZ = 38192000.0;
 
-void axi_write(Vaxi4_lite_acqu *top, uint32_t address, uint32_t data) {
-  bool address_sent = false;
-  bool data_sent = false;
-
-  top->s_axi_awaddr = address;
-  top->s_axi_wdata = data;
-  top->s_axi_wstrb = 0xF;
-  top->s_axi_bready = 0;
-
-  for (int cycle = 0;
-       cycle < AXI_TIMEOUT_CYCLES && (!address_sent || !data_sent); ++cycle) {
-    top->s_axi_awvalid = !address_sent;
-    top->s_axi_wvalid = !data_sent;
-    top->aclk = 0;
-    top->eval();
-    bool address_handshake = !address_sent && top->s_axi_awready;
-    bool data_handshake = !data_sent && top->s_axi_wready;
-    top->aclk = 1;
-    top->eval();
-    address_sent = address_sent || address_handshake;
-    data_sent = data_sent || data_handshake;
-  }
-
-  top->s_axi_awvalid = 0;
-  top->s_axi_wvalid = 0;
-  if (!address_sent || !data_sent) {
-    throw std::runtime_error("AXI write request timed out waiting for AW/W");
-  }
-
-  top->s_axi_bready = 1;
-  for (int cycle = 0; cycle < AXI_TIMEOUT_CYCLES; ++cycle) {
-    top->aclk = 0;
-    top->eval();
-    bool response_valid = top->s_axi_bvalid;
-    uint8_t response = top->s_axi_bresp;
-    top->aclk = 1;
-    top->eval();
-    if (response_valid) {
-      top->s_axi_bready = 0;
-      if (response != 0) {
-        throw std::runtime_error("AXI write returned an error response");
-      }
-      return;
-    }
-  }
-  top->s_axi_bready = 0;
-  throw std::runtime_error("AXI write timed out waiting for B");
-}
-
-uint32_t axi_read(Vaxi4_lite_acqu *top, uint32_t address) {
-  top->s_axi_araddr = address;
-  top->s_axi_arvalid = 1;
-  top->s_axi_rready = 0;
-  bool address_sent = false;
-
-  for (int cycle = 0; cycle < AXI_TIMEOUT_CYCLES && !address_sent; ++cycle) {
-    top->aclk = 0;
-    top->eval();
-    bool address_handshake = top->s_axi_arready;
-    top->aclk = 1;
-    top->eval();
-    address_sent = address_handshake;
-  }
-  top->s_axi_arvalid = 0;
-  if (!address_sent) {
-    throw std::runtime_error("AXI read timed out waiting for AR");
-  }
-
-  top->s_axi_rready = 1;
-  for (int cycle = 0; cycle < AXI_TIMEOUT_CYCLES; ++cycle) {
-    top->aclk = 0;
-    top->eval();
-    bool response_valid = top->s_axi_rvalid;
-    uint32_t data = top->s_axi_rdata;
-    uint8_t response = top->s_axi_rresp;
-    top->aclk = 1;
-    top->eval();
-    if (response_valid) {
-      top->s_axi_rready = 0;
-      if (response != 0) {
-        throw std::runtime_error("AXI read returned an error response");
-      }
-      return data;
-    }
-  }
-  top->s_axi_rready = 0;
-  throw std::runtime_error("AXI read timed out waiting for R");
-}
-
-void reset_dut(Vaxi4_lite_acqu *top) {
-  top->aclk = 0;
-  top->aresetn = 1;
-  top->eval();
-  top->aresetn = 0;
+void reset_dut(Vtop_acqu *top) {
+  top->clk = 0;
+  top->rst = 1;
+  top->adc_input = 0;
+  top->phase_step = 0x40000000;
+  top->start_capture = 0;
+  top->doppler_step = 0;
+  top->fft_gold_code_re = 0;
+  top->fft_gold_code_im = 0;
   top->eval();
   for (int cycle = 0; cycle < 10; ++cycle) {
-    top->aclk = 0;
+    top->clk = 0;
     top->eval();
-    top->aclk = 1;
+    top->clk = 1;
     top->eval();
   }
-  top->aclk = 0;
-  top->aresetn = 1;
+  top->clk = 0;
+  top->rst = 0;
   top->eval();
+}
+
+void print_peak_rss() {
+#if defined(__APPLE__) || defined(__linux__)
+  struct rusage usage {};
+  if (getrusage(RUSAGE_SELF, &usage) == 0) {
+#if defined(__APPLE__)
+    const double peak_rss_mb = usage.ru_maxrss / (1024.0 * 1024.0);
+#else
+    const double peak_rss_mb = usage.ru_maxrss / 1024.0;
+#endif
+    std::cout << "Peak resident memory : " << peak_rss_mb << " MB\n";
+    return;
+  }
+#endif
+  std::cout << "Peak resident memory : unavailable\n";
 }
 } // namespace
 
@@ -134,8 +73,9 @@ int32_t calc_doppler_step(int hz) {
 }
 
 int main(int argc, char **argv) {
+  const auto total_start = std::chrono::steady_clock::now();
   Verilated::commandArgs(argc, argv);
-  Vaxi4_lite_acqu *top = new Vaxi4_lite_acqu;
+  Vtop_acqu *top = new Vtop_acqu;
 
   std::ifstream in_file("bin/gps_if_signal.bin",
                         std::ios::binary | std::ios::ate);
@@ -144,6 +84,7 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  const auto load_start = std::chrono::steady_clock::now();
   std::streamsize file_size = in_file.tellg();
 
   in_file.seekg(0, std::ios::beg);
@@ -159,22 +100,25 @@ int main(int argc, char **argv) {
     return 1;
   }
   in_file.close();
+  const auto load_end = std::chrono::steady_clock::now();
 
   std::vector<int32_t> fft_re, fft_im, mix_re, mix_im;
   std::vector<uint64_t> power_2d;
 
-  fft_re.reserve(4096);
-  fft_im.reserve(4096);
-  mix_re.reserve(4096);
-  mix_im.reserve(4096);
-  power_2d.reserve(21 * 4096);
+  fft_re.reserve(FFT_SIZE);
+  fft_im.reserve(FFT_SIZE);
+  mix_re.reserve(FFT_SIZE);
+  mix_im.reserve(FFT_SIZE);
+  power_2d.reserve(DOPPLER_HYPOTHESES * FFT_SIZE);
 
   std::vector<int> dopplers;
-  for (int d = -5000; d <= 5000; d += 500) {
+  dopplers.reserve(DOPPLER_HYPOTHESES);
+  for (int d = DOPPLER_MIN_HZ; d <= DOPPLER_MAX_HZ; d += DOPPLER_STEP_HZ) {
     dopplers.push_back(d);
   }
 
-  std::cout << "Starting 2D Doppler Search: -5 kHz to +5 kHz..." << std::endl;
+  std::cout << "Starting 2D Doppler Search: -50 kHz to +50 kHz ("
+            << dopplers.size() << " hypotheses)..." << std::endl;
 
   bool global_signal_found = false;
   int best_doppler = 0;
@@ -182,33 +126,36 @@ int main(int argc, char **argv) {
   uint64_t best_power = 0;
   double best_snr = 0.0;
   uint64_t best_threshold = 0;
+  uint64_t processed_samples = 0;
 
+  const auto search_start = std::chrono::steady_clock::now();
+  const std::clock_t cpu_start = std::clock();
   for (int doppler_hz : dopplers) {
     reset_dut(top);
-    axi_write(top, REG_PHASE_STEP, 0x40000000);
-    if (axi_read(top, REG_PHASE_STEP) != 0x40000000) {
-      throw std::runtime_error("AXI phase-step register readback mismatch");
-    }
-    axi_write(top, REG_DOPPLER_STEP,
-              static_cast<uint32_t>(calc_doppler_step(doppler_hz)));
+    top->doppler_step = calc_doppler_step(doppler_hz);
 
-    int adc_idx = 0;
+    size_t adc_idx = 0;
     int points_collected = 0;
-    axi_write(top, REG_CTRL, 1);
+    top->start_capture = 1;
+    top->clk = 0;
+    top->eval();
+    top->clk = 1;
+    top->eval();
+    top->start_capture = 0;
 
-    while (!Verilated::gotFinish() && points_collected < 4096) {
-      top->aclk = 0;
+    while (!Verilated::gotFinish() && points_collected < FFT_SIZE) {
+      top->clk = 0;
       top->adc_input = (adc_idx < adc_data.size()) ? adc_data[adc_idx++] : 0;
       top->eval();
-      top->aclk = 1;
+      top->clk = 1;
       top->eval();
 
       if (doppler_hz == 0) {
-        if (top->fft_ready && fft_re.size() < 4096) {
+        if (top->fft_ready && fft_re.size() < FFT_SIZE) {
           fft_re.push_back(sign_ext_28(top->fft_out_re));
           fft_im.push_back(sign_ext_28(top->fft_out_im));
         }
-        if (top->mix_out_valid && mix_re.size() < 4096) {
+        if (top->mix_out_valid && mix_re.size() < FFT_SIZE) {
           mix_re.push_back(sign_ext_18(top->mix_out_re));
           mix_im.push_back(sign_ext_18(top->mix_out_im));
         }
@@ -221,7 +168,9 @@ int main(int argc, char **argv) {
 
     }
 
-    std::vector<uint64_t> current_frame(power_2d.end() - 4096, power_2d.end());
+    processed_samples += adc_idx;
+    std::vector<uint64_t> current_frame(power_2d.end() - FFT_SIZE,
+                                        power_2d.end());
     DetectionResult det = apply_neyman_pearson(current_frame, 1e-5);
 
     std::cout << "  Doppler " << doppler_hz << " Hz -> Done." << std::endl;
@@ -267,7 +216,49 @@ int main(int argc, char **argv) {
                mix_im.size() * sizeof(int32_t));
   s_file.close();
 
-  std::cout << "Simulation finished successfully!" << std::endl;
+  const std::clock_t cpu_end = std::clock();
+  const auto search_end = std::chrono::steady_clock::now();
   delete top;
+
+  const auto total_end = std::chrono::steady_clock::now();
+  const double load_seconds =
+      std::chrono::duration<double>(load_end - load_start).count();
+  const double search_seconds =
+      std::chrono::duration<double>(search_end - search_start).count();
+  const double total_seconds =
+      std::chrono::duration<double>(total_end - total_start).count();
+  const double simulated_seconds = processed_samples / ADC_SAMPLE_RATE_HZ;
+  const double samples_per_second =
+      search_seconds > 0.0 ? processed_samples / search_seconds : 0.0;
+  const uint64_t output_bytes =
+      power_2d.size() * sizeof(uint64_t) +
+      (fft_re.size() + fft_im.size() + mix_re.size() + mix_im.size()) *
+          sizeof(int32_t);
+
+  std::cout << std::fixed << std::setprecision(3);
+  std::cout << "\n=== Coarse Acquisition Performance ===\n"
+            << "Doppler hypotheses    : " << dopplers.size() << "\n"
+            << "ADC samples processed : " << processed_samples << "\n"
+            << "Simulated duration    : " << simulated_seconds << " s\n"
+            << "Signal load time      : " << load_seconds << " s\n"
+            << "Search time           : " << search_seconds << " s\n"
+            << "Time per hypothesis   : "
+            << (dopplers.empty() ? 0.0 : search_seconds * 1000.0 / dopplers.size())
+            << " ms\n"
+            << "Total process time    : " << total_seconds << " s\n"
+            << "Processing throughput : " << samples_per_second / 1e6
+            << " MSamples/s\n"
+            << "Real-time factor      : "
+            << (search_seconds > 0.0 ? simulated_seconds / search_seconds : 0.0)
+            << "x\n"
+            << "Output data            : " << output_bytes << " bytes\n";
+  if (cpu_start != static_cast<std::clock_t>(-1) &&
+      cpu_end != static_cast<std::clock_t>(-1)) {
+    std::cout << "CPU time              : "
+              << static_cast<double>(cpu_end - cpu_start) / CLOCKS_PER_SEC
+              << " s\n";
+  }
+  print_peak_rss();
+  std::cout << "Simulation finished successfully!" << std::endl;
   return 0;
 }

@@ -1,12 +1,18 @@
 #include <cmath>
 #include <cstdint>
+#include <ctime>
+#include <chrono>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <string>
 #include <vector>
 
+#if defined(__APPLE__) || defined(__linux__)
+#include <sys/resource.h>
+#endif
+
 #include "Vtracker_channel.h"
-#include "Vtracker_channel___024root.h"
 #include "verilated.h"
 
 #include "gnss_demodulator.hpp"
@@ -25,11 +31,6 @@ struct TrackingRecord {
   int32_t code_adjust_reg;
 };
 
-struct TactRecord {
-  uint32_t tact;
-  int32_t i_sum;
-  int32_t q_sum;
-};
 #pragma pack(pop)
 
 int32_t sign_ext24(uint32_t val) {
@@ -38,7 +39,24 @@ int32_t sign_ext24(uint32_t val) {
   return static_cast<int32_t>(val);
 }
 
+void print_peak_rss() {
+#if defined(__APPLE__) || defined(__linux__)
+  struct rusage usage {};
+  if (getrusage(RUSAGE_SELF, &usage) == 0) {
+#if defined(__APPLE__)
+    const double peak_rss_mb = usage.ru_maxrss / (1024.0 * 1024.0);
+#else
+    const double peak_rss_mb = usage.ru_maxrss / 1024.0;
+#endif
+    std::cout << "Peak resident memory: " << peak_rss_mb << " MB\n";
+    return;
+  }
+#endif
+  std::cout << "Peak resident memory: unavailable\n";
+}
+
 int main(int argc, char **argv) {
+  const auto total_start = std::chrono::steady_clock::now();
   Verilated::commandArgs(argc, argv);
   Vtracker_channel *dut = new Vtracker_channel;
 
@@ -75,6 +93,7 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  const auto load_start = std::chrono::steady_clock::now();
   std::streamsize file_size = in_file.tellg();
   in_file.seekg(0, std::ios::beg);
 
@@ -88,10 +107,10 @@ int main(int argc, char **argv) {
     return 1;
   }
   in_file.close();
+  const auto load_end = std::chrono::steady_clock::now();
 
   std::ofstream bin_file("bin/tracking_results.bin", std::ios::binary);
-  std::ofstream tact_bin("bin/correlation_tact.bin", std::ios::binary);
-  if (!bin_file.is_open() || !tact_bin.is_open()) {
+  if (!bin_file.is_open()) {
     std::cerr << "Error: Cannot create output binary files" << std::endl;
     return 1;
   }
@@ -122,11 +141,14 @@ int main(int argc, char **argv) {
   NavDataParser parser;
 
   uint32_t ms_counter = 0;
-  uint32_t tact = 0;
+  uint64_t processed_samples = 0;
 
   std::cout << "=== Starting CLOSED-LOOP Simulation ===" << std::endl;
 
+  const auto simulation_start = std::chrono::steady_clock::now();
+  const std::clock_t cpu_start = std::clock();
   for (size_t adc_idx = code_shift_adc; adc_idx < adc_data.size(); ++adc_idx) {
+    processed_samples++;
 
     dut->adc_data_in = adc_data[adc_idx];
 
@@ -134,19 +156,6 @@ int main(int argc, char **argv) {
     dut->eval();
     dut->clk = 1;
     dut->eval();
-
-    int current_i =
-        sign_ext24(dut->rootp->tracker_channel__DOT__u_accum__DOT__sum_i_p);
-    int current_q =
-        sign_ext24(dut->rootp->tracker_channel__DOT__u_accum__DOT__sum_q_p);
-
-    TactRecord trec;
-    trec.tact = tact;
-    trec.i_sum = current_i;
-    trec.q_sum = current_q;
-    tact_bin.write(reinterpret_cast<const char *>(&trec), sizeof(TactRecord));
-
-    tact++;
 
     if (dut->dump_valid) {
       ms_counter++;
@@ -191,12 +200,49 @@ int main(int argc, char **argv) {
     }
   }
 
-  tact_bin.close();
   bin_file.close();
+  const std::clock_t cpu_end = std::clock();
+  const auto simulation_end = std::chrono::steady_clock::now();
   dut->final();
   delete dut;
 
   demodulator.print_words();
+
+  const auto total_end = std::chrono::steady_clock::now();
+  const double load_seconds =
+      std::chrono::duration<double>(load_end - load_start).count();
+  const double simulation_seconds =
+      std::chrono::duration<double>(simulation_end - simulation_start).count();
+  const double total_seconds =
+      std::chrono::duration<double>(total_end - total_start).count();
+  const double simulated_seconds = processed_samples / F_SYS;
+  const double samples_per_second =
+      simulation_seconds > 0.0 ? processed_samples / simulation_seconds : 0.0;
+
+  std::cout << std::fixed << std::setprecision(3);
+  std::cout << "\n=== Tracking Performance ===\n"
+            << "ADC samples processed : " << processed_samples << "\n"
+            << "Correlation dumps     : " << ms_counter << "\n"
+            << "Simulated duration    : " << simulated_seconds << " s\n"
+            << "Signal load time      : " << load_seconds << " s\n"
+            << "Tracking loop time    : " << simulation_seconds << " s\n"
+            << "Total process time    : " << total_seconds << " s\n"
+            << "Processing throughput : " << samples_per_second / 1e6
+            << " MSamples/s\n"
+            << "Real-time factor      : "
+            << (simulation_seconds > 0.0
+                    ? simulated_seconds / simulation_seconds
+                    : 0.0)
+            << "x\n"
+            << "Tracking output       : "
+            << ms_counter * sizeof(TrackingRecord) << " bytes\n";
+  if (cpu_start != static_cast<std::clock_t>(-1) &&
+      cpu_end != static_cast<std::clock_t>(-1)) {
+    std::cout << "CPU time              : "
+              << static_cast<double>(cpu_end - cpu_start) / CLOCKS_PER_SEC
+              << " s\n";
+  }
+  print_peak_rss();
 
   std::cout << "Simulation finished! Check tracking_results.bin" << std::endl;
   return 0;
